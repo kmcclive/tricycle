@@ -28,6 +28,7 @@ use tricycle_core::{
     AppSettings,
     config::{AudioConfig, CropConfig, HardwareAcceleration, SubtitleConfig, Trim, VideoCodec, VideoConfig},
     crop,
+    disc,
     hardware::{EncoderSupport, HardwareEncoder, detect_encoders},
     i18n::Language,
     job::{JobId, JobStatus, Metadata, TranscodeJob},
@@ -40,6 +41,10 @@ use tricycle_core::{
 
 use crate::{
     i18n::{Msg, t},
+    source_input::{
+        PlannedJob, SourceInput, SourceInputError, SourceSelection, classify_source, expand_source,
+        plan_file_job, plan_title_jobs,
+    },
     theme, views,
 };
 
@@ -91,6 +96,12 @@ enum WorkerEvent {
     Finished(Result<RunOutcome, RunError>),
 }
 
+/// Extra queue-row information for jobs created from disc titles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobOrigin {
+    pub title_id: String,
+}
+
 pub struct TricycleApp {
     // Shell / chrome
     pub lang: Language,
@@ -99,6 +110,12 @@ pub struct TricycleApp {
 
     // Source
     pub source_path: String,
+    /// Classification preview of the typed path.
+    pub source_kind: Option<Result<SourceInput, SourceInputError>>,
+    /// Expanded files or disc titles.
+    pub selection: SourceSelection,
+    /// File currently shown in the media summary.
+    pub probe_path: Option<PathBuf>,
     pub probe: ProbeState,
     /// Whether an auto-crop detection pass is running for the current source.
     pub crop_detecting: bool,
@@ -117,6 +134,8 @@ pub struct TricycleApp {
     pub queue: JobQueue,
     /// Per-job progress (0..100) fed by the runner.
     pub progress: HashMap<JobId, f32>,
+    /// Disc title metadata for jobs that came from a title.
+    pub job_origins: HashMap<JobId, JobOrigin>,
     /// Job currently being transcoded.
     pub active: Option<JobId>,
     /// Latest progress snapshot of the active job.
@@ -159,6 +178,9 @@ impl TricycleApp {
             focus_handle: cx.focus_handle(),
             focused_field: None,
             source_path: String::new(),
+            source_kind: None,
+            selection: SourceSelection::None,
+            probe_path: None,
             probe: ProbeState::Idle,
             crop_detecting: false,
             encoder_detection: EncoderDetection::Detecting,
@@ -170,6 +192,7 @@ impl TricycleApp {
             tags: String::new(),
             queue: JobQueue::new(),
             progress: HashMap::new(),
+            job_origins: HashMap::new(),
             active: None,
             active_progress: None,
             running: false,
@@ -221,17 +244,111 @@ impl TricycleApp {
     // Source inspection
     // -----------------------------------------------------------------
 
-    fn inspect_source(&mut self, cx: &mut Context<Self>) {
-        let path = self.source_path.trim().to_string();
-        if path.is_empty() {
-            self.probe = ProbeState::Idle;
-            return;
+    /// Re-classifies the typed path; called whenever the text changes.
+    fn reclassify_source(&mut self) {
+        let trimmed = self.source_path.trim();
+        self.source_kind = if trimmed.is_empty() {
+            None
+        } else {
+            Some(classify_source(Path::new(trimmed)))
+        };
+        self.selection.clear();
+        self.probe_path = None;
+        self.probe = ProbeState::Idle;
+        if matches!(self.video.crop, CropConfig::Detected(_)) {
+            // The detected crop belongs to the previous source.
+            self.video.crop = CropConfig::Auto;
         }
-        if !Path::new(&path).exists() {
-            self.probe = ProbeState::Failed(self.t(Msg::FileNotFound).to_string());
-            return;
-        }
+    }
 
+    /// Classifies and expands the typed source, then probes the first entry.
+    fn open_source(&mut self, cx: &mut Context<Self>) {
+        let trimmed = self.source_path.trim().to_string();
+        let input = match classify_source(Path::new(&trimmed)) {
+            Ok(input) => input,
+            Err(error) => {
+                let message = match &error {
+                    SourceInputError::Empty => self.t(Msg::StatusNeedSource).to_string(),
+                    SourceInputError::NotFound(path) => {
+                        format!("{} {}", self.t(Msg::PathNotFound), path.display())
+                    }
+                };
+                self.source_kind = Some(Err(error));
+                self.selection.clear();
+                self.probe_path = None;
+                self.probe = ProbeState::Idle;
+                self.status = SharedString::from(message);
+                return;
+            }
+        };
+        self.source_kind = Some(Ok(input.clone()));
+
+        match input {
+            SourceInput::Disc { root, kind } => match disc::enumerate_titles(&root) {
+                Ok(titles) => {
+                    self.selection = SourceSelection::Disc {
+                        root,
+                        kind,
+                        titles,
+                        selected: None,
+                    };
+                    if self.selection.is_empty() {
+                        self.status = SharedString::from(self.t(Msg::StatusNoTitles));
+                    } else {
+                        self.select_disc_title(0, cx);
+                    }
+                }
+                Err(error) => {
+                    self.selection.clear();
+                    self.status = SharedString::from(error.to_string());
+                }
+            },
+            other => match expand_source(&other) {
+                Ok(files) => {
+                    self.selection = SourceSelection::Files {
+                        files,
+                        selected: None,
+                    };
+                    if self.selection.is_empty() {
+                        self.status = SharedString::from(self.t(Msg::StatusNoMediaFiles));
+                    } else {
+                        self.select_file(0, cx);
+                    }
+                }
+                Err(error) => {
+                    self.selection.clear();
+                    self.status = SharedString::from(error.to_string());
+                }
+            },
+        }
+    }
+
+    /// Selects a file from the expanded list and probes it.
+    pub fn select_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(path) = self.selection.select_file(index) {
+            self.inspect_path(path, cx);
+        }
+    }
+
+    /// Selects a disc title; the first of its files is probed.
+    pub fn select_disc_title(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(title) = self.selection.select_title(index) else {
+            return;
+        };
+        match title.files.first().cloned() {
+            Some(path) => self.inspect_path(path, cx),
+            None => {
+                self.probe_path = None;
+                let message = self.t(Msg::TitleNoFiles).to_string();
+                self.probe = ProbeState::Failed(message.clone());
+                self.status = SharedString::from(message);
+            }
+        }
+    }
+
+    /// Probes one concrete file with ffprobe and updates the summary panel.
+    fn inspect_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.probe_path = Some(path.clone());
         self.probe = ProbeState::Probing;
         self.status = SharedString::from(self.t(Msg::Probing));
 
@@ -244,7 +361,6 @@ impl TricycleApp {
                 return;
             }
         };
-        let path = PathBuf::from(path);
 
         let task = cx.background_spawn(async move { probe::inspect_with(&path, &ffprobe) });
         cx.spawn(async move |this, cx| {
@@ -299,7 +415,9 @@ impl TricycleApp {
         let Ok(ffmpeg) = self.ffmpeg_path() else {
             return;
         };
-        let source = PathBuf::from(self.source_path.trim());
+        let Some(source) = self.probe_path.clone() else {
+            return;
+        };
 
         self.crop_detecting = true;
         self.status = SharedString::from(self.t(Msg::CropDetecting));
@@ -338,7 +456,7 @@ impl TricycleApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.inspect_source(cx);
+        self.open_source(cx);
         cx.notify();
     }
 
@@ -474,14 +592,99 @@ impl TricycleApp {
         self.progress.get(&id).copied().unwrap_or(0.0)
     }
 
-    fn add_to_queue(&mut self) {
-        let Some(media) = self.media().cloned() else {
+    /// Plans the jobs for the current selection and queues them.
+    fn add_to_queue(&mut self, cx: &mut Context<Self>) {
+        let plan = self.current_plan();
+        if plan.is_empty() {
             self.status = SharedString::from(self.t(Msg::StatusNeedSource));
             return;
+        }
+        self.queue_plan(plan, cx);
+    }
+
+    /// The jobs the Add to Queue action would create for the current
+    /// selection.
+    pub fn current_plan(&self) -> Vec<PlannedJob> {
+        if let Some(file) = self.selection.selected_file() {
+            return vec![plan_file_job(file)];
+        }
+        if let (SourceSelection::Disc { root, .. }, Some(title)) =
+            (&self.selection, self.selection.selected_title())
+        {
+            return plan_title_jobs(root, title);
+        }
+        Vec::new()
+    }
+
+    /// Probes every planned file and pushes a job per successful probe.
+    fn queue_plan(&mut self, plan: Vec<PlannedJob>, cx: &mut Context<Self>) {
+        let ffprobe = match crate::ffmpeg::find_ffprobe() {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = SharedString::from(error.to_string());
+                return;
+            }
         };
-        let source = PathBuf::from(self.source_path.trim());
-        let destination = output_path(&source);
-        let mut job = TranscodeJob::new(&source, &destination, media);
+        let task = cx.background_spawn(async move {
+            plan.into_iter()
+                .map(|planned| {
+                    let media = probe::inspect_with(&planned.source, &ffprobe);
+                    (planned, media)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            this.update(cx, |app, cx| {
+                app.push_probed_jobs(results);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Creates one job per successfully probed planned file, in plan order.
+    fn push_probed_jobs(
+        &mut self,
+        results: Vec<(PlannedJob, Result<MediaInfo, probe::ProbeError>)>,
+    ) {
+        let mut added = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        for (planned, media) in results {
+            match media {
+                Ok(mut media) => {
+                    // A disc title spans several files, so the probed first
+                    // file's duration is not the duration of the whole job.
+                    if let Some(duration) = planned.duration {
+                        media.duration = duration;
+                    }
+                    let mut job = TranscodeJob::new(&planned.source, &planned.destination, media)
+                        .with_source_files(planned.files.clone());
+                    self.configure_job(&mut job);
+                    let id = self.queue.push(job);
+                    self.progress.insert(id, 0.0);
+                    if let Some(title_id) = planned.title_id {
+                        self.job_origins.insert(id, JobOrigin { title_id });
+                    }
+                    added += 1;
+                }
+                Err(error) => failures.push(format!("{}: {error}", file_name(&planned.source))),
+            }
+        }
+        if added > 0 {
+            self.status =
+                SharedString::from(format!("{} ({added})", self.t(Msg::StatusAddedToQueue)));
+            self.save_settings();
+        }
+        if let Some(first) = failures.first() {
+            self.status =
+                SharedString::from(format!("{} {}", self.t(Msg::StatusProbeFailed), first));
+        }
+    }
+
+    /// Copies the current encoding session onto a new job.
+    fn configure_job(&self, job: &mut TranscodeJob) {
         job.video = self.video.clone();
         // `Auto` never reaches the ffmpeg argument builder: it is resolved to
         // the concrete accelerator detected on this machine (or software).
@@ -490,11 +693,6 @@ impl TricycleApp {
         job.subtitles = self.subtitles;
         job.trim = self.trim();
         job.metadata = self.metadata();
-
-        let id = self.queue.push(job);
-        self.progress.insert(id, 0.0);
-        self.status = SharedString::from(self.t(Msg::StatusAddedToQueue));
-        self.save_settings();
     }
 
     pub(crate) fn on_add_to_queue(
@@ -503,7 +701,7 @@ impl TricycleApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.add_to_queue();
+        self.add_to_queue(cx);
         cx.notify();
     }
 
@@ -706,6 +904,12 @@ impl TricycleApp {
         }
         self.queue.remove(id);
         self.progress.remove(&id);
+        self.job_origins.remove(&id);
+    }
+
+    /// Disc title metadata for a queued job, if it came from a title.
+    pub fn job_origin(&self, id: JobId) -> Option<&JobOrigin> {
+        self.job_origins.get(&id)
     }
 
     pub fn retry_job(&mut self, id: JobId) {
@@ -763,11 +967,7 @@ impl TricycleApp {
 
         if changed {
             if field == Field::SourcePath {
-                self.probe = ProbeState::Idle;
-                if matches!(self.video.crop, CropConfig::Detected(_)) {
-                    // The detected crop belongs to the previous source.
-                    self.video.crop = CropConfig::Auto;
-                }
+                self.reclassify_source();
             }
             cx.notify();
         } else if self.focused_field.is_none() {
@@ -853,15 +1053,6 @@ pub fn parse_tags(text: &str) -> Metadata {
         }
     }
     metadata
-}
-
-/// Output next to the source, e.g. `clip.mkv` -> `clip.tricycle.mkv`.
-fn output_path(source: &Path) -> PathBuf {
-    let stem = source
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("output");
-    source.with_file_name(format!("{stem}.tricycle.mkv"))
 }
 
 /// Human readable byte count.
@@ -1010,14 +1201,6 @@ mod tests {
         assert_eq!(
             metadata.tags.get("artist").map(String::as_str),
             Some("World")
-        );
-    }
-
-    #[test]
-    fn output_path_uses_source_stem() {
-        assert_eq!(
-            output_path(Path::new("clip.mp4")),
-            PathBuf::from("clip.tricycle.mkv")
         );
     }
 

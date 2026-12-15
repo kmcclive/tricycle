@@ -11,6 +11,7 @@
 mod app;
 mod ffmpeg;
 mod i18n;
+mod source_input;
 mod theme;
 mod views;
 mod widgets;

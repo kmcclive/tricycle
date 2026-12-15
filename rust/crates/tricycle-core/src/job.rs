@@ -156,6 +156,10 @@ impl Metadata {
 pub struct TranscodeJob {
     pub id: JobId,
     pub source: PathBuf,
+    /// Additional input files, in playback order, for sources that span
+    /// several files (a DVD/Blu-ray title). Empty means `source` alone.
+    #[serde(default)]
+    pub source_files: Vec<PathBuf>,
     pub destination: PathBuf,
     pub media: MediaInfo,
     pub video: VideoConfig,
@@ -179,6 +183,7 @@ impl TranscodeJob {
         Self {
             id: JobId::next(),
             source: source.into(),
+            source_files: Vec::new(),
             destination: destination.into(),
             media,
             video: VideoConfig::default(),
@@ -186,6 +191,35 @@ impl TranscodeJob {
             subtitles: SubtitleConfig::default(),
             trim: Trim::default(),
             metadata: Metadata::default(),
+        }
+    }
+
+    /// Sets the ordered files of a multi-file source (e.g. a disc title).
+    ///
+    /// With more than one file, ffmpeg receives them through the `concat:`
+    /// protocol, which is why the files must share a format/codec (as DVD
+    /// `VOB` or Blu-ray `M2TS` segments of one title do).
+    pub fn with_source_files(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.source_files = files.into_iter().collect();
+        self
+    }
+
+    /// The input target passed to ffmpeg.
+    ///
+    /// This is the source path, or a `concat:` URL when the title spans
+    /// several files.
+    pub fn input_target(&self) -> String {
+        match self.source_files.as_slice() {
+            [] => self.source.to_string_lossy().into_owned(),
+            [single] => single.to_string_lossy().into_owned(),
+            files => {
+                let joined = files
+                    .iter()
+                    .map(|file| file.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("|");
+                format!("concat:{joined}")
+            }
         }
     }
 
@@ -286,7 +320,7 @@ impl TranscodeJob {
         }
 
         args.push("-i".into());
-        args.push(self.source.to_string_lossy().into_owned());
+        args.push(self.input_target());
 
         match (self.trim.start, self.trim.end) {
             (None, Some(end)) => {
@@ -1070,6 +1104,40 @@ mod tests {
         assert!(to > input);
         assert_eq!(args[to + 1], "00:01:30.000");
         assert!(!args.iter().any(|arg| arg == "-ss" || arg == "-t"));
+    }
+
+    #[test]
+    fn multi_file_source_uses_the_concat_protocol() {
+        let mut job = job(sdr_media());
+        job.source = PathBuf::from(r"C:\disc\VIDEO_TS\VTS_01_1.VOB");
+        job = job.with_source_files(vec![
+            PathBuf::from(r"C:\disc\VIDEO_TS\VTS_01_1.VOB"),
+            PathBuf::from(r"C:\disc\VIDEO_TS\VTS_01_2.VOB"),
+        ]);
+
+        let args = job.args(Path::new("ffmpeg"));
+        let input = position(&args, "-i");
+        assert_eq!(
+            args[input + 1],
+            r"concat:C:\disc\VIDEO_TS\VTS_01_1.VOB|C:\disc\VIDEO_TS\VTS_01_2.VOB"
+        );
+    }
+
+    #[test]
+    fn single_file_source_does_not_use_the_concat_protocol() {
+        let job = job(sdr_media()).with_source_files(vec![PathBuf::from("input.mkv")]);
+        assert_eq!(job.input_target(), "input.mkv");
+    }
+
+    #[test]
+    fn source_files_default_to_empty_when_missing_from_json() {
+        let job = job(sdr_media());
+        let mut value = serde_json::to_value(&job).unwrap();
+        value.as_object_mut().unwrap().remove("source_files");
+
+        let parsed: TranscodeJob = serde_json::from_value(value).unwrap();
+        assert!(parsed.source_files.is_empty());
+        assert_eq!(parsed.input_target(), job.source.to_string_lossy());
     }
 
     #[test]

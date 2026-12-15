@@ -389,6 +389,55 @@ fn plan_without_probe_json_requires_ffprobe() {
 }
 
 #[test]
+fn plan_with_a_disc_title_concatenates_its_files() {
+    let root = TempDir::new().unwrap();
+    let video_ts = root.path().join("VIDEO_TS");
+    fs::create_dir_all(&video_ts).unwrap();
+    fs::write(video_ts.join("VTS_01_1.VOB"), b"part 1").unwrap();
+    fs::write(video_ts.join("VTS_01_2.VOB"), b"part 2").unwrap();
+
+    let fixture = Fixture::new();
+    let assert = tricycle()
+        .arg("plan")
+        .arg(root.path())
+        .arg("--output")
+        .arg(fixture.output())
+        .arg("--title")
+        .arg("01")
+        .arg("--probe-json")
+        .arg(fixture.probe_json())
+        .assert()
+        .success();
+
+    let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
+    assert!(stdout.contains("concat:"), "{stdout}");
+    assert!(stdout.contains("VTS_01_1.VOB|"), "{stdout}");
+    assert!(stdout.contains("VTS_01_2.VOB"), "{stdout}");
+}
+
+#[test]
+fn plan_with_an_unknown_disc_title_fails() {
+    let root = TempDir::new().unwrap();
+    let video_ts = root.path().join("VIDEO_TS");
+    fs::create_dir_all(&video_ts).unwrap();
+    fs::write(video_ts.join("VTS_01_1.VOB"), b"part 1").unwrap();
+
+    let fixture = Fixture::new();
+    tricycle()
+        .arg("plan")
+        .arg(root.path())
+        .arg("--output")
+        .arg(fixture.output())
+        .arg("--title")
+        .arg("99")
+        .arg("--probe-json")
+        .arg(fixture.probe_json())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("disc title not found: 99"));
+}
+
+#[test]
 fn queue_add_then_list() {
     let fixture = Fixture::new();
 

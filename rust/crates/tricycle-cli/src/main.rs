@@ -41,6 +41,8 @@ enum CliError {
     Json(#[from] serde_json::Error),
     #[error("no media files matched {0}")]
     NoSources(String),
+    #[error("disc title not found: {0}")]
+    TitleNotFound(String),
     #[error("template not found: {0}")]
     TemplateNotFound(String),
     #[error("invalid {what}: {value}")]
@@ -115,6 +117,9 @@ enum Commands {
 struct TranscodeArgs {
     /// Input file, folder or glob pattern.
     source: PathBuf,
+    /// Disc title id to transcode as one concatenated input (see `titles`).
+    #[arg(long)]
+    title: Option<String>,
     /// Output file; the extension selects the container.
     #[arg(short, long)]
     output: PathBuf,
@@ -482,7 +487,7 @@ fn render_titles(titles: &[disc::DiscTitle]) -> String {
 }
 
 fn build_job(args: &TranscodeArgs) -> Result<TranscodeJob, CliError> {
-    let source = resolve_source(&args.source)?;
+    let (source, source_files) = resolve_source_input(&args.source, args.title.as_deref())?;
     let media = load_media(&source, args.probe_json.as_deref())?;
 
     let settings = AppSettings::load().unwrap_or_default();
@@ -494,7 +499,7 @@ fn build_job(args: &TranscodeArgs) -> Result<TranscodeJob, CliError> {
         None => None,
     };
 
-    let mut job = TranscodeJob::new(&source, &args.output, media);
+    let mut job = TranscodeJob::new(&source, &args.output, media).with_source_files(source_files);
 
     if let Some(template) = &template {
         job.video = template.video.clone();
@@ -575,8 +580,32 @@ fn default_audio(media: &MediaInfo) -> Vec<AudioConfig> {
         .unwrap_or_default()
 }
 
-/// Expands a CLI source argument to the first matching input.
+/// Expands a CLI source argument to its first matching input.
 fn resolve_source(path: &Path) -> Result<PathBuf, CliError> {
+    Ok(resolve_source_input(path, None)?.0)
+}
+
+/// Expands a CLI source argument to its first matching input, or selects a
+/// disc title and returns all of its files in playback order.
+fn resolve_source_input(
+    path: &Path,
+    title_id: Option<&str>,
+) -> Result<(PathBuf, Vec<PathBuf>), CliError> {
+    if let Some(title_id) = title_id {
+        let titles = disc::enumerate_titles(path)?;
+        let title = titles
+            .iter()
+            .find(|title| title.id == title_id)
+            .ok_or_else(|| CliError::TitleNotFound(title_id.to_string()))?;
+        let first = title
+            .files
+            .first()
+            .cloned()
+            .ok_or_else(|| CliError::NoSources(path.display().to_string()))?;
+
+        return Ok((first, title.files.clone()));
+    }
+
     let spec = SourceSpec::from_path(path);
     // An explicitly named file is accepted regardless of its extension; a
     // folder or pattern is filtered down to media files.
@@ -585,10 +614,13 @@ fn resolve_source(path: &Path) -> Result<PathBuf, CliError> {
         _ => source::MEDIA_EXTENSIONS,
     };
 
-    spec.expand(extensions)?
+    let source = spec
+        .expand(extensions)?
         .into_iter()
         .next()
-        .ok_or_else(|| CliError::NoSources(path.display().to_string()))
+        .ok_or_else(|| CliError::NoSources(path.display().to_string()))?;
+
+    Ok((source.clone(), vec![source]))
 }
 
 fn load_media(source: &Path, probe_json: Option<&Path>) -> Result<MediaInfo, CliError> {

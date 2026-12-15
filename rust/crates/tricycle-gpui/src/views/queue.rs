@@ -4,12 +4,12 @@ use gpui::{
     ClickEvent, Context, FontWeight, IntoElement, SharedString, div, prelude::*, px,
 };
 use tricycle_core::{
-    job::JobStatus,
+    job::{JobId, JobStatus},
     queue::QueuedJob,
 };
 
 use crate::{
-    app::TricycleApp,
+    app::{JobOrigin, TricycleApp},
     i18n::{Language, Msg},
     theme, widgets,
 };
@@ -245,7 +245,10 @@ fn job_row(
                             div()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child(SharedString::from(format!("#{}", id.value()))),
+                                .child(SharedString::from(job_id_label(
+                                    app.job_origin(id),
+                                    id,
+                                ))),
                         ),
                 )
                 .child(controls),
@@ -308,8 +311,15 @@ fn job_row(
         })
 }
 
-fn status_label(lang: Language, status: &JobStatus) -> &'static str {
-    match status {
+/// `#7` or `#7 · title01` for jobs that came from a disc title.
+fn job_id_label(origin: Option<&JobOrigin>, id: JobId) -> String {
+    match origin {
+        Some(origin) => format!("#{} · title{}", id.value(), origin.title_id),
+        None => format!("#{}", id.value()),
+    }
+}
+
+fn status_label(lang: Language, status: &JobStatus) -> &'static str {    match status {
         JobStatus::Queued => Msg::Queued.tr(lang),
         JobStatus::Running => Msg::Running.tr(lang),
         JobStatus::Completed => Msg::Completed.tr(lang),
@@ -325,5 +335,23 @@ fn status_color(status: &JobStatus) -> gpui::Hsla {
         JobStatus::Completed => theme::success(),
         JobStatus::Failed { .. } => theme::danger(),
         JobStatus::Cancelled => theme::warning(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin() -> JobOrigin {
+        JobOrigin {
+            title_id: "01".into(),
+        }
+    }
+
+    #[test]
+    fn job_id_label_includes_the_title_id() {
+        let id = JobId::from_raw(7);
+        assert_eq!(job_id_label(None, id), "#7");
+        assert_eq!(job_id_label(Some(&origin()), id), "#7 · title01");
     }
 }

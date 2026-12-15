@@ -1,12 +1,13 @@
-//! Locating the ffmpeg/ffprobe executables used by the desktop app.
+//! Locating the ffmpeg and ffprobe executables used by the desktop app.
 //!
 //! Resolution order for each tool:
 //! 1. its environment variable (`TRICYCLE_FFMPEG` / `TRICYCLE_FFPROBE`; an
-//!    explicit path that is missing is an error rather than a silent fallback),
-//! 2. the tool on `PATH`,
+//!    explicit path that is missing is an error rather than a silent
+//!    fallback),
+//! 2. the executable on `PATH`,
 //! 3. the binary bundled with the legacy Windows UI
-//!    (`Tricycle.UI.Windows/Assets/Tools/FFmpeg/`) when running from a source
-//!    checkout.
+//!    (`Tricycle.UI.Windows/Assets/Tools/FFmpeg/…`) when running from a
+//!    source checkout.
 
 use std::{
     ffi::OsStr,
@@ -16,48 +17,71 @@ use std::{
 
 /// Environment variable that overrides the ffmpeg location.
 pub const FFMPEG_ENV: &str = "TRICYCLE_FFMPEG";
-
 /// Environment variable that overrides the ffprobe location.
 pub const FFPROBE_ENV: &str = "TRICYCLE_FFPROBE";
 
 /// Location of the ffmpeg binary bundled with the legacy Windows UI,
 /// relative to the repository root.
 pub const BUNDLED_FFMPEG: &str = "Tricycle.UI.Windows/Assets/Tools/FFmpeg/ffmpeg.exe";
-
-/// Location of the ffprobe binary bundled with the legacy Windows UI,
-/// relative to the repository root.
+/// Location of the bundled ffprobe binary.
 pub const BUNDLED_FFPROBE: &str = "Tricycle.UI.Windows/Assets/Tools/FFmpeg/ffprobe.exe";
 
-/// The ffmpeg executable name searched for on `PATH`.
-pub fn ffmpeg_exe_name() -> &'static str {
-    if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }
+/// An external executable the app depends on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Ffmpeg,
+    Ffprobe,
 }
 
-/// The ffprobe executable name searched for on `PATH`.
-pub fn ffprobe_exe_name() -> &'static str {
-    if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" }
+impl Tool {
+    /// Base name without the platform extension.
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::Ffmpeg => "ffmpeg",
+            Tool::Ffprobe => "ffprobe",
+        }
+    }
+
+    /// Executable name on this platform.
+    pub fn exe_name(self) -> &'static str {
+        if cfg!(windows) {
+            match self {
+                Tool::Ffmpeg => "ffmpeg.exe",
+                Tool::Ffprobe => "ffprobe.exe",
+            }
+        } else {
+            self.name()
+        }
+    }
+
+    /// The override environment variable.
+    pub fn env_var(self) -> &'static str {
+        match self {
+            Tool::Ffmpeg => FFMPEG_ENV,
+            Tool::Ffprobe => FFPROBE_ENV,
+        }
+    }
+
+    /// The bundled binary path relative to the repository root.
+    pub fn bundled_relative(self) -> &'static str {
+        match self {
+            Tool::Ffmpeg => BUNDLED_FFMPEG,
+            Tool::Ffprobe => BUNDLED_FFPROBE,
+        }
+    }
 }
 
-/// Error returned when no usable tool binary can be found.
+/// Error returned when no usable executable can be found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolNotFound {
-    tool: &'static str,
-    env: &'static str,
+    tool: Tool,
     tried: Vec<String>,
 }
-
-/// Backwards-compatible name for the ffmpeg lookup error.
-pub type FfmpegNotFound = ToolNotFound;
 
 impl ToolNotFound {
     /// Every location that was checked, for display in the UI.
     pub fn tried(&self) -> &[String] {
         &self.tried
-    }
-
-    /// The tool that could not be located (`ffmpeg` or `ffprobe`).
-    pub fn tool(&self) -> &'static str {
-        self.tool
     }
 }
 
@@ -66,8 +90,8 @@ impl fmt::Display for ToolNotFound {
         write!(
             f,
             "{} not found (set {}, add it to PATH, or install the bundled binary). Tried: {}",
-            self.tool,
-            self.env,
+            self.tool.name(),
+            self.tool.env_var(),
             self.tried().join(", ")
         )
     }
@@ -76,71 +100,35 @@ impl fmt::Display for ToolNotFound {
 impl std::error::Error for ToolNotFound {}
 
 /// Locates ffmpeg using the process environment.
-pub fn find_ffmpeg() -> Result<PathBuf, FfmpegNotFound> {
-    let override_path = std::env::var_os(FFMPEG_ENV).map(PathBuf::from);
-    let search_path = std::env::var_os("PATH");
-    let repo_root = find_repo_root();
-    pick_ffmpeg(
-        override_path.as_deref(),
-        search_path.as_deref(),
-        repo_root.as_deref(),
-    )
+pub fn find_ffmpeg() -> Result<PathBuf, ToolNotFound> {
+    find_tool(Tool::Ffmpeg)
 }
 
 /// Locates ffprobe using the process environment.
 pub fn find_ffprobe() -> Result<PathBuf, ToolNotFound> {
-    let override_path = std::env::var_os(FFPROBE_ENV).map(PathBuf::from);
+    find_tool(Tool::Ffprobe)
+}
+
+/// Locates `tool` using the process environment.
+pub fn find_tool(tool: Tool) -> Result<PathBuf, ToolNotFound> {
+    let override_path = std::env::var_os(tool.env_var()).map(PathBuf::from);
     let search_path = std::env::var_os("PATH");
     let repo_root = find_repo_root();
-    pick_ffprobe(
+    pick_tool(
+        tool,
         override_path.as_deref(),
         search_path.as_deref(),
         repo_root.as_deref(),
     )
 }
 
-/// Pure ffmpeg resolution logic, separated from the environment for testing.
+/// Pure resolution logic, separated from the environment for testing.
 ///
-/// `override_path` is the value of [`FFMPEG_ENV`], `search_path` the `PATH`
-/// variable and `repo_root` the root of a source checkout.
-pub fn pick_ffmpeg(
-    override_path: Option<&Path>,
-    search_path: Option<&OsStr>,
-    repo_root: Option<&Path>,
-) -> Result<PathBuf, FfmpegNotFound> {
-    pick_tool(
-        "ffmpeg",
-        ffmpeg_exe_name(),
-        FFMPEG_ENV,
-        BUNDLED_FFMPEG,
-        override_path,
-        search_path,
-        repo_root,
-    )
-}
-
-/// Pure ffprobe resolution logic, separated from the environment for testing.
-pub fn pick_ffprobe(
-    override_path: Option<&Path>,
-    search_path: Option<&OsStr>,
-    repo_root: Option<&Path>,
-) -> Result<PathBuf, ToolNotFound> {
-    pick_tool(
-        "ffprobe",
-        ffprobe_exe_name(),
-        FFPROBE_ENV,
-        BUNDLED_FFPROBE,
-        override_path,
-        search_path,
-        repo_root,
-    )
-}
-
-fn pick_tool(
-    tool: &'static str,
-    exe_name: &str,
-    env: &'static str,
-    bundled: &str,
+/// `override_path` is the value of the tool's environment variable,
+/// `search_path` the `PATH` variable and `repo_root` the root of a source
+/// checkout.
+pub fn pick_tool(
+    tool: Tool,
     override_path: Option<&Path>,
     search_path: Option<&OsStr>,
     repo_root: Option<&Path>,
@@ -151,13 +139,13 @@ fn pick_tool(
         if path.is_file() {
             return Ok(path.to_path_buf());
         }
-        tried.push(format!("{env}={}", path.display()));
-        return Err(ToolNotFound { tool, env, tried });
+        tried.push(format!("{}={}", tool.env_var(), path.display()));
+        return Err(ToolNotFound { tool, tried });
     }
 
     if let Some(search_path) = search_path {
         for directory in std::env::split_paths(search_path) {
-            let candidate = directory.join(exe_name);
+            let candidate = directory.join(tool.exe_name());
             if candidate.is_file() {
                 return Ok(candidate);
             }
@@ -166,14 +154,14 @@ fn pick_tool(
     }
 
     if let Some(root) = repo_root {
-        let candidate = root.join(bundled);
+        let candidate = root.join(tool.bundled_relative());
         if candidate.is_file() {
             return Ok(candidate);
         }
         tried.push(candidate.display().to_string());
     }
 
-    Err(ToolNotFound { tool, env, tried })
+    Err(ToolNotFound { tool, tried })
 }
 
 /// Walks up from the working directory and the executable looking for the
@@ -240,25 +228,30 @@ mod tests {
     fn override_wins_when_it_exists() {
         let directory = TempDir::new("override");
         let fake = directory.touch("custom-ffmpeg.exe");
-        assert_eq!(pick_ffmpeg(Some(&fake), None, None).unwrap(), fake);
+        assert_eq!(
+            pick_tool(Tool::Ffmpeg, Some(&fake), None, None).unwrap(),
+            fake
+        );
     }
 
     #[test]
     fn missing_override_is_an_error() {
         let directory = TempDir::new("bad-override");
         let missing = directory.path().join("nope.exe");
-        let error = pick_ffmpeg(Some(&missing), None, None).unwrap_err();
+        let error = pick_tool(Tool::Ffmpeg, Some(&missing), None, None).unwrap_err();
         assert!(error.to_string().contains(FFMPEG_ENV));
-        assert_eq!(error.tool(), "ffmpeg");
         assert!(error.tried()[0].contains("nope.exe"));
     }
 
     #[test]
     fn path_is_searched() {
         let directory = TempDir::new("path");
-        let fake = directory.touch(ffmpeg_exe_name());
+        let fake = directory.touch(Tool::Ffmpeg.exe_name());
         let search = std::env::join_paths([directory.path()]).unwrap();
-        assert_eq!(pick_ffmpeg(None, Some(&search), None).unwrap(), fake);
+        assert_eq!(
+            pick_tool(Tool::Ffmpeg, None, Some(&search), None).unwrap(),
+            fake
+        );
     }
 
     #[test]
@@ -266,42 +259,32 @@ mod tests {
         let directory = TempDir::new("bundled");
         let fake = directory.touch(BUNDLED_FFMPEG);
         assert_eq!(
-            pick_ffmpeg(None, None, Some(directory.path())).unwrap(),
+            pick_tool(Tool::Ffmpeg, None, None, Some(directory.path())).unwrap(),
             fake
         );
+    }
+
+    #[test]
+    fn ffprobe_is_resolved_independently() {
+        let directory = TempDir::new("ffprobe");
+        let fake = directory.touch(BUNDLED_FFPROBE);
+        assert_eq!(
+            pick_tool(Tool::Ffprobe, None, None, Some(directory.path())).unwrap(),
+            fake
+        );
+
+        let missing = pick_tool(Tool::Ffprobe, None, None, Some(directory.path().join("nope").as_path()))
+            .unwrap_err();
+        assert!(missing.to_string().contains(FFPROBE_ENV));
     }
 
     #[test]
     fn reports_everything_it_tried() {
         let directory = TempDir::new("missing");
         let search = std::env::join_paths([directory.path()]).unwrap();
-        let error = pick_ffmpeg(None, Some(&search), Some(directory.path())).unwrap_err();
+        let error =
+            pick_tool(Tool::Ffmpeg, None, Some(&search), Some(directory.path())).unwrap_err();
         assert_eq!(error.tried().len(), 2);
         assert!(error.to_string().contains("Tried:"));
-    }
-
-    #[test]
-    fn ffprobe_uses_its_own_override() {
-        let directory = TempDir::new("ffprobe-override");
-        let fake = directory.touch("custom-ffprobe.exe");
-        assert_eq!(pick_ffprobe(Some(&fake), None, None).unwrap(), fake);
-    }
-
-    #[test]
-    fn ffprobe_is_searched_on_path() {
-        let directory = TempDir::new("ffprobe-path");
-        let fake = directory.touch(ffprobe_exe_name());
-        let search = std::env::join_paths([directory.path()]).unwrap();
-        assert_eq!(pick_ffprobe(None, Some(&search), None).unwrap(), fake);
-    }
-
-    #[test]
-    fn bundled_ffprobe_is_the_last_resort() {
-        let directory = TempDir::new("ffprobe-bundled");
-        let fake = directory.touch(BUNDLED_FFPROBE);
-        assert_eq!(
-            pick_ffprobe(None, None, Some(directory.path())).unwrap(),
-            fake
-        );
     }
 }
