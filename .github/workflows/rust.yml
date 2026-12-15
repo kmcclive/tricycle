@@ -49,9 +49,7 @@ jobs:
         run: cargo clippy -p tricycle-core -p tricycle-cli --all-targets -- -D warnings
 
       - name: Build GPUI app
-        if: runner.os != 'Linux'
         run: cargo build -p tricycle-gpui
 
       - name: Test GPUI state
-        if: runner.os != 'Linux'
         run: cargo test -p tricycle-gpui
