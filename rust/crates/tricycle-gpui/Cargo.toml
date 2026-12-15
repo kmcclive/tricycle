@@ -1,0 +1,16 @@
+[package]
+name = "tricycle-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "tricycle-gpui"
+path = "src/main.rs"
+
+[dependencies]
+tricycle-core.workspace = true
+gpui.workspace = true
+gpui_platform = "0.3.0"
