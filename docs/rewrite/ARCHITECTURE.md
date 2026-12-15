@@ -1,8 +1,7 @@
 # Tricycle Rust + GPUI rewrite
 
-This directory documents the Rust rewrite of Tricycle. The legacy C# app stays
-in the repository root until the rewrite reaches feature parity; both are built
-from the same checkout.
+This directory documents the Rust rewrite of Tricycle. The legacy C# app has
+been removed from this branch; the Rust workspace is the application.
 
 ## Goals
 
@@ -53,9 +52,6 @@ cargo test          # core + CLI unit/integration tests
 cargo build         # builds every crate, including the GPUI app
 cargo run -p tricycle-gpui
 ```
-
-The legacy Windows app is built with `tools/build-windows.ps1` from the repo
-root; see that script for the required SDK/Build Tools combination.
 
 ## Portability
 

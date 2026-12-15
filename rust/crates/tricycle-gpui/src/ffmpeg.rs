@@ -5,8 +5,7 @@
 //!    explicit path that is missing is an error rather than a silent
 //!    fallback),
 //! 2. the executable on `PATH`,
-//! 3. the binary bundled with the legacy Windows UI
-//!    (`Tricycle.UI.Windows/Assets/Tools/FFmpeg/…`) when running from a
+//! 3. the binary bundled under `tools/FFmpeg/bin/` when running from a
 //!    source checkout.
 
 use std::{
@@ -20,11 +19,11 @@ pub const FFMPEG_ENV: &str = "TRICYCLE_FFMPEG";
 /// Environment variable that overrides the ffprobe location.
 pub const FFPROBE_ENV: &str = "TRICYCLE_FFPROBE";
 
-/// Location of the ffmpeg binary bundled with the legacy Windows UI,
+/// Location of the ffmpeg binary bundled in the repository,
 /// relative to the repository root.
-pub const BUNDLED_FFMPEG: &str = "Tricycle.UI.Windows/Assets/Tools/FFmpeg/ffmpeg.exe";
+pub const BUNDLED_FFMPEG: &str = "tools/FFmpeg/bin/ffmpeg.exe";
 /// Location of the bundled ffprobe binary.
-pub const BUNDLED_FFPROBE: &str = "Tricycle.UI.Windows/Assets/Tools/FFmpeg/ffprobe.exe";
+pub const BUNDLED_FFPROBE: &str = "tools/FFmpeg/bin/ffprobe.exe";
 
 /// An external executable the app depends on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,7 +164,7 @@ pub fn pick_tool(
 }
 
 /// Walks up from the working directory and the executable looking for the
-/// legacy UI folder of a source checkout.
+/// Rust workspace of a source checkout.
 fn find_repo_root() -> Option<PathBuf> {
     let mut starts = Vec::new();
     if let Ok(directory) = std::env::current_dir() {
@@ -178,7 +177,7 @@ fn find_repo_root() -> Option<PathBuf> {
     }
     for start in starts {
         for ancestor in start.ancestors().take(12) {
-            if ancestor.join("Tricycle.UI.Windows").is_dir() {
+            if ancestor.join("rust").join("Cargo.toml").is_file() {
                 return Some(ancestor.to_path_buf());
             }
         }
@@ -286,5 +285,20 @@ mod tests {
             pick_tool(Tool::Ffmpeg, None, Some(&search), Some(directory.path())).unwrap_err();
         assert_eq!(error.tried().len(), 2);
         assert!(error.to_string().contains("Tried:"));
+    }
+
+    #[test]
+    fn finds_the_bundled_tools_from_the_source_checkout() {
+        let root = find_repo_root().expect("tests run inside the source checkout");
+        assert!(
+            root.join(BUNDLED_FFMPEG).is_file(),
+            "{}",
+            root.join(BUNDLED_FFMPEG).display()
+        );
+        assert!(
+            root.join(BUNDLED_FFPROBE).is_file(),
+            "{}",
+            root.join(BUNDLED_FFPROBE).display()
+        );
     }
 }
