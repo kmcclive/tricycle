@@ -115,4 +115,7 @@ messages! {
     CropDetecting => "Detecting black bars…", "Détection des bandes noires…";
     CropDetected => "Auto crop detected.", "Recadrage automatique détecté.";
     CropDetectFailed => "Crop detection found nothing; keeping Auto.", "Aucun recadrage détecté ; Auto conservé.";
+    Unavailable => "unavailable", "indisponible";
+    DetectingEncoders => "Detecting encoders…", "Détection des encodeurs…";
+    EncoderDetectionUnavailable => "Encoder detection unavailable:", "Détection des encodeurs indisponible :";
 }

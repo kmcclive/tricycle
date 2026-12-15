@@ -129,39 +129,63 @@ pub fn chip_group<T>(
 where
     T: Clone + PartialEq + 'static,
 {
+    chip_group_items(
+        cx,
+        group,
+        options.into_iter().map(|(value, label)| (value, label, true)),
+        selected,
+        set,
+    )
+}
+
+/// Like [`chip_group`], but each option carries an `enabled` flag. Disabled
+/// chips are dimmed and not clickable.
+pub fn chip_group_items<T>(
+    cx: &mut Context<TricycleApp>,
+    group: &'static str,
+    options: impl IntoIterator<Item = (T, SharedString, bool)>,
+    selected: &T,
+    set: impl Fn(&mut TricycleApp, T) + Clone + 'static,
+) -> Div
+where
+    T: Clone + PartialEq + 'static,
+{
     let selected = selected.clone();
     let mut chips = Vec::new();
-    for (ix, (value, label)) in options.into_iter().enumerate() {
+    for (ix, (value, label, enabled)) in options.into_iter().enumerate() {
         let is_selected = value == selected;
         let set = set.clone();
-        chips.push(
-            div()
-                .id(ElementId::Name(format!("{group}-{ix}").into()))
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(26.))
-                .px(px(10.))
-                .rounded(px(theme::RADIUS_SM))
-                .bg(if is_selected {
-                    theme::accent()
-                } else {
-                    theme::panel_alt()
-                })
-                .text_color(if is_selected {
-                    gpui::white()
-                } else {
-                    theme::text_muted()
-                })
-                .text_sm()
-                .cursor_pointer()
+        let chip = div()
+            .id(ElementId::Name(format!("{group}-{ix}").into()))
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(26.))
+            .px(px(10.))
+            .rounded(px(theme::RADIUS_SM))
+            .bg(if is_selected {
+                theme::accent()
+            } else {
+                theme::panel_alt()
+            })
+            .text_color(if is_selected {
+                gpui::white()
+            } else {
+                theme::text_muted()
+            })
+            .text_sm();
+
+        let chip = if enabled {
+            chip.cursor_pointer()
                 .hover(|style| style.bg(theme::surface_hover()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     set(this, value.clone());
                     cx.notify();
                 }))
-                .child(label),
-        );
+        } else {
+            chip.opacity(0.45)
+        };
+        chips.push(chip.child(label));
     }
     div().flex().flex_wrap().gap(px(6.)).children(chips)
 }

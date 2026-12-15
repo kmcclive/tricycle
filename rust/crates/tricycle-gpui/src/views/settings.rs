@@ -7,7 +7,7 @@ use tricycle_core::config::{
 };
 
 use crate::{
-    app::{Field, TricycleApp},
+    app::{EncoderDetection, Field, TricycleApp},
     i18n::Msg,
     widgets,
 };
@@ -192,23 +192,73 @@ pub fn render(app: &mut TricycleApp, cx: &mut Context<TricycleApp>) -> impl Into
     body = body.child(widgets::two_col(audio_codec, mixdown));
 
     // --- Hardware / tone mapping ----------------------------------------
-    let hardware = labeled(
+    let support = app.encoder_support().copied();
+    let codec = app.video.codec;
+    let requested_hardware = app.video.hardware;
+    let hardware_options = [
+        HardwareAcceleration::None,
+        HardwareAcceleration::Auto,
+        HardwareAcceleration::Nvenc,
+        HardwareAcceleration::Qsv,
+        HardwareAcceleration::VideoToolbox,
+    ]
+    .into_iter()
+    .map(|hardware| {
+        let mut label = SharedString::from(hardware.label());
+        let mut enabled = true;
+        if let Some(support) = support
+            && matches!(
+                hardware,
+                HardwareAcceleration::Nvenc
+                    | HardwareAcceleration::Qsv
+                    | HardwareAcceleration::VideoToolbox
+            )
+            && support.select(codec, hardware).is_none()
+        {
+            enabled = false;
+            label = SharedString::from(format!(
+                "{} ({})",
+                hardware.label(),
+                Msg::Unavailable.tr(lang)
+            ));
+        }
+        (hardware, label, enabled)
+    });
+    let mut hardware = labeled(
         Msg::HardwareAcceleration.tr(lang),
-        widgets::chip_group(
+        widgets::chip_group_items(
             cx,
             "hardware",
-            [
-                HardwareAcceleration::None,
-                HardwareAcceleration::Auto,
-                HardwareAcceleration::Nvenc,
-                HardwareAcceleration::Qsv,
-            ]
-            .into_iter()
-            .map(|hardware| (hardware, SharedString::from(hardware.label()))),
+            hardware_options,
             &app.video.hardware,
             |app, hardware| app.video.hardware = hardware,
         ),
     );
+    let detection_hint = match &app.encoder_detection {
+        EncoderDetection::Detecting => Some((
+            SharedString::from(Msg::DetectingEncoders.tr(lang)),
+            crate::theme::accent(),
+        )),
+        EncoderDetection::Unavailable(error) => Some((
+            SharedString::from(format!(
+                "{} {}",
+                Msg::EncoderDetectionUnavailable.tr(lang),
+                error
+            )),
+            crate::theme::danger(),
+        )),
+        EncoderDetection::Ready(support) => Some((
+            SharedString::from(crate::app::encoder_label(
+                support,
+                codec,
+                requested_hardware,
+            )),
+            crate::theme::text_muted(),
+        )),
+    };
+    if let Some((hint, color)) = detection_hint {
+        hardware = hardware.child(div().text_xs().text_color(color).child(hint));
+    }
     let tone_map = labeled(
         Msg::ToneMap.tr(lang),
         widgets::chip_group(

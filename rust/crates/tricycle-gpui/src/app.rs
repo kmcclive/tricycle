@@ -11,6 +11,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,8 +26,9 @@ use gpui::{
 };
 use tricycle_core::{
     AppSettings,
-    config::{AudioConfig, CropConfig, SubtitleConfig, Trim, VideoConfig},
+    config::{AudioConfig, CropConfig, HardwareAcceleration, SubtitleConfig, Trim, VideoCodec, VideoConfig},
     crop,
+    hardware::{EncoderSupport, HardwareEncoder, detect_encoders},
     i18n::Language,
     job::{JobId, JobStatus, Metadata, TranscodeJob},
     media::MediaInfo,
@@ -72,6 +74,17 @@ impl ProbeState {
     }
 }
 
+/// State of the one-shot ffmpeg encoder capability scan.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EncoderDetection {
+    /// `ffmpeg -encoders` is running.
+    Detecting,
+    /// Encoder capabilities were parsed.
+    Ready(EncoderSupport),
+    /// ffmpeg is missing or the scan failed.
+    Unavailable(String),
+}
+
 /// Messages sent from the ffmpeg worker thread to the UI.
 enum WorkerEvent {
     Progress(TranscodeProgress),
@@ -89,6 +102,8 @@ pub struct TricycleApp {
     pub probe: ProbeState,
     /// Whether an auto-crop detection pass is running for the current source.
     pub crop_detecting: bool,
+    /// Result of the ffmpeg encoder capability scan.
+    pub encoder_detection: EncoderDetection,
 
     // Encoding session
     pub video: VideoConfig,
@@ -139,13 +154,14 @@ impl TricycleApp {
         let portable = AppSettings::is_portable();
         let settings_path = AppSettings::default_path();
 
-        Self {
+        let mut app = Self {
             lang,
             focus_handle: cx.focus_handle(),
             focused_field: None,
             source_path: String::new(),
             probe: ProbeState::Idle,
             crop_detecting: false,
+            encoder_detection: EncoderDetection::Detecting,
             video,
             audio,
             subtitles,
@@ -163,7 +179,9 @@ impl TricycleApp {
             portable,
             settings_path: SharedString::from(settings_path.display().to_string()),
             settings,
-        }
+        };
+        app.detect_encoder_support(cx);
+        app
     }
 
     pub fn t(&self, msg: Msg) -> &'static str {
@@ -331,6 +349,74 @@ impl TricycleApp {
     }
 
     // -----------------------------------------------------------------
+    // Hardware encoder detection
+    // -----------------------------------------------------------------
+
+    /// The detected encoder capabilities, once the scan has finished.
+    pub fn encoder_support(&self) -> Option<&EncoderSupport> {
+        match &self.encoder_detection {
+            EncoderDetection::Ready(support) => Some(support),
+            _ => None,
+        }
+    }
+
+    /// Runs `ffmpeg -encoders` once on the background executor and parses the
+    /// output with [`detect_encoders`].
+    fn detect_encoder_support(&mut self, cx: &mut Context<Self>) {
+        let ffmpeg = match self.ffmpeg_path() {
+            Ok(path) => path,
+            Err(error) => {
+                self.encoder_detection = EncoderDetection::Unavailable(error);
+                return;
+            }
+        };
+        self.encoder_detection = EncoderDetection::Detecting;
+
+        let task = cx.background_spawn(async move {
+            std::process::Command::new(&ffmpeg)
+                .args(["-hide_banner", "-encoders"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |app, cx| {
+                app.encoder_detection = match result {
+                    Ok(output) if output.status.success() => {
+                        // The list goes to stdout; keep stderr too so unusual
+                        // builds that log there are still parsed.
+                        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+                        text.push_str(&String::from_utf8_lossy(&output.stderr));
+                        EncoderDetection::Ready(detect_encoders(&text))
+                    }
+                    Ok(output) => EncoderDetection::Unavailable(format!(
+                        "ffmpeg -encoders exited with status {}",
+                        output.status.code().unwrap_or(-1)
+                    )),
+                    Err(error) => {
+                        EncoderDetection::Unavailable(format!("could not run ffmpeg: {error}"))
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The hardware value stored on a new job: `Auto` is replaced by the
+    /// concrete accelerator the local ffmpeg can actually use.
+    fn job_hardware(&self) -> HardwareAcceleration {
+        hardware_for_job(
+            self.encoder_support(),
+            self.video.codec,
+            self.video.hardware,
+        )
+    }
+
+    // -----------------------------------------------------------------
     // Encoding session
     // -----------------------------------------------------------------
 
@@ -389,6 +475,9 @@ impl TricycleApp {
         let destination = output_path(&source);
         let mut job = TranscodeJob::new(&source, &destination, media);
         job.video = self.video.clone();
+        // `Auto` never reaches the ffmpeg argument builder: it is resolved to
+        // the concrete accelerator detected on this machine (or software).
+        job.video.hardware = self.job_hardware();
         job.audio = vec![self.audio];
         job.subtitles = self.subtitles;
         job.trim = self.trim();
@@ -443,12 +532,18 @@ impl TricycleApp {
         if !self.running {
             return;
         }
-        let Some(job) = self.queue.next() else {
+        let Some(mut job) = self.queue.next() else {
             self.running = false;
             self.active = None;
             self.status = SharedString::from(self.t(Msg::StatusFinished));
             return;
         };
+        // Re-resolve in case the selection was made before detection finished.
+        job.video.hardware = hardware_for_job(
+            self.encoder_support(),
+            job.video.codec,
+            job.video.hardware,
+        );
         let id = job.id;
         let name = file_name(&job.source);
         self.active = Some(id);
@@ -822,6 +917,71 @@ fn failure_message(outcome: &RunOutcome) -> String {
     }
 }
 
+/// Resolves a hardware request to a concrete accelerator using detected
+/// encoder support.
+///
+/// * `None` stays `None` (software encoding).
+/// * `Auto` becomes the accelerator of the best available hardware encoder,
+///   or `None` when no hardware encoder is available.
+/// * A specific accelerator becomes `None` when it is unavailable.
+pub fn resolve_hardware(
+    support: &EncoderSupport,
+    codec: VideoCodec,
+    requested: HardwareAcceleration,
+) -> HardwareAcceleration {
+    match requested {
+        HardwareAcceleration::None => HardwareAcceleration::None,
+        HardwareAcceleration::Auto => support
+            .select(codec, HardwareAcceleration::Auto)
+            .filter(|encoder| encoder.is_hardware())
+            .map(HardwareEncoder::acceleration)
+            .unwrap_or(HardwareAcceleration::None),
+        specific => support
+            .select(codec, specific)
+            .map(|_| specific)
+            .unwrap_or(HardwareAcceleration::None),
+    }
+}
+
+/// Human readable summary of what a hardware selection resolves to, e.g.
+/// `Auto → hevc_nvenc` or `Auto → libx265 (software)`.
+pub fn encoder_label(
+    support: &EncoderSupport,
+    codec: VideoCodec,
+    requested: HardwareAcceleration,
+) -> String {
+    match support.select(codec, requested) {
+        Some(encoder) if encoder.is_hardware() => {
+            format!("{} → {}", requested.label(), encoder.name())
+        }
+        Some(encoder) => format!("{} → {} (software)", requested.label(), encoder.name()),
+        None => format!("{} → unavailable", requested.label()),
+    }
+}
+
+/// The hardware value written onto a job.
+///
+/// Without detection results, `Auto` falls back to software while an
+/// explicitly requested accelerator is kept as-is (ffmpeg reports a clear
+/// error if it cannot be used).
+pub fn hardware_for_job(
+    support: Option<&EncoderSupport>,
+    codec: VideoCodec,
+    requested: HardwareAcceleration,
+) -> HardwareAcceleration {
+    match (requested, support) {
+        (HardwareAcceleration::None, _) => HardwareAcceleration::None,
+        (HardwareAcceleration::Auto, Some(support)) => {
+            resolve_hardware(support, codec, HardwareAcceleration::Auto)
+        }
+        (HardwareAcceleration::Auto, None) => HardwareAcceleration::None,
+        (specific, Some(support)) if support.select(codec, specific).is_none() => {
+            HardwareAcceleration::None
+        }
+        (specific, _) => specific,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,6 +1069,113 @@ mod tests {
             stderr_tail: String::new(),
         };
         assert_eq!(failure_message(&empty), "ffmpeg exited with status 2");
+    }
+
+    /// Encoder list with NVENC + QSV for H.264, NVENC for HEVC and both
+    /// software encoders.
+    const ENCODERS: &str = "\
+ V....D libx264  libx264 (codec h264)
+ V....D libx265  libx265 (codec hevc)
+ V....D h264_nvenc  NVIDIA NVENC H.264 encoder (codec h264)
+ V....D hevc_nvenc  NVIDIA NVENC hevc encoder (codec hevc)
+ V..... h264_qsv  H.264 QSV (codec h264)
+";
+
+    fn encoder_support() -> EncoderSupport {
+        detect_encoders(ENCODERS)
+    }
+
+    #[test]
+    fn resolve_hardware_picks_the_concrete_accelerator() {
+        let support = encoder_support();
+        assert_eq!(
+            resolve_hardware(&support, VideoCodec::Hevc, HardwareAcceleration::Auto),
+            HardwareAcceleration::Nvenc
+        );
+        assert_eq!(
+            resolve_hardware(&support, VideoCodec::Avc, HardwareAcceleration::Qsv),
+            HardwareAcceleration::Qsv
+        );
+        // hevc_qsv is not in the encoder list.
+        assert_eq!(
+            resolve_hardware(&support, VideoCodec::Hevc, HardwareAcceleration::Qsv),
+            HardwareAcceleration::None
+        );
+        assert_eq!(
+            resolve_hardware(&support, VideoCodec::Hevc, HardwareAcceleration::None),
+            HardwareAcceleration::None
+        );
+    }
+
+    #[test]
+    fn resolve_hardware_falls_back_to_none() {
+        let software_only = detect_encoders(" V....D libx265  libx265 (codec hevc)\n");
+        assert_eq!(
+            resolve_hardware(&software_only, VideoCodec::Hevc, HardwareAcceleration::Auto),
+            HardwareAcceleration::None
+        );
+        assert_eq!(
+            resolve_hardware(
+                &EncoderSupport::default(),
+                VideoCodec::Avc,
+                HardwareAcceleration::Auto
+            ),
+            HardwareAcceleration::None
+        );
+    }
+
+    #[test]
+    fn encoder_labels_show_the_resolved_encoder() {
+        let support = encoder_support();
+        assert_eq!(
+            encoder_label(&support, VideoCodec::Hevc, HardwareAcceleration::Auto),
+            "Auto → hevc_nvenc"
+        );
+        let software_only = detect_encoders(" V....D libx265  libx265 (codec hevc)\n");
+        assert_eq!(
+            encoder_label(&software_only, VideoCodec::Hevc, HardwareAcceleration::Auto),
+            "Auto → libx265 (software)"
+        );
+        assert_eq!(
+            encoder_label(&support, VideoCodec::Hevc, HardwareAcceleration::Qsv),
+            "Quick Sync → unavailable"
+        );
+    }
+
+    #[test]
+    fn jobs_get_the_concrete_accelerator() {
+        let support = encoder_support();
+        assert_eq!(
+            hardware_for_job(Some(&support), VideoCodec::Hevc, HardwareAcceleration::Auto),
+            HardwareAcceleration::Nvenc
+        );
+        assert_eq!(
+            hardware_for_job(Some(&support), VideoCodec::Hevc, HardwareAcceleration::Nvenc),
+            HardwareAcceleration::Nvenc
+        );
+        // VideoToolbox is not available for AVC here, so it is dropped.
+        assert_eq!(
+            hardware_for_job(
+                Some(&support),
+                VideoCodec::Avc,
+                HardwareAcceleration::VideoToolbox
+            ),
+            HardwareAcceleration::None
+        );
+        // Without detection, Auto falls back to software but explicit
+        // requests are kept.
+        assert_eq!(
+            hardware_for_job(None, VideoCodec::Hevc, HardwareAcceleration::Auto),
+            HardwareAcceleration::None
+        );
+        assert_eq!(
+            hardware_for_job(None, VideoCodec::Hevc, HardwareAcceleration::Nvenc),
+            HardwareAcceleration::Nvenc
+        );
+        assert_eq!(
+            hardware_for_job(Some(&support), VideoCodec::Hevc, HardwareAcceleration::None),
+            HardwareAcceleration::None
+        );
     }
 
     /// Real ffmpeg execution: generates a tiny clip, transcodes it with the
