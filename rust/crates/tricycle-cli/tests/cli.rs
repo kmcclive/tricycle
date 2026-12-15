@@ -109,9 +109,65 @@ fn help_lists_every_subcommand() {
 
 #[test]
 fn subcommands_have_help() {
-    for subcommand in ["probe", "plan", "convert", "crop", "queue"] {
+    for subcommand in ["probe", "plan", "convert", "crop", "titles", "queue"] {
         tricycle().args([subcommand, "--help"]).assert().success();
     }
+}
+
+#[test]
+fn titles_lists_dvd_titles() {
+    let root = TempDir::new().unwrap();
+    let video_ts = root.path().join("VIDEO_TS");
+    fs::create_dir_all(&video_ts).unwrap();
+    fs::write(video_ts.join("VTS_01_1.VOB"), b"part 1").unwrap();
+    fs::write(video_ts.join("VTS_01_2.VOB"), b"part 2").unwrap();
+
+    tricycle()
+        .arg("titles")
+        .arg(root.path())
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("01: DVD title 1")
+                .and(predicate::str::contains("unknown"))
+                .and(predicate::str::contains("0 chapter(s)")),
+        );
+}
+
+#[test]
+fn titles_json_output() {
+    let root = TempDir::new().unwrap();
+    let video_ts = root.path().join("VIDEO_TS");
+    fs::create_dir_all(&video_ts).unwrap();
+    fs::write(video_ts.join("VTS_03_1.VOB"), b"only").unwrap();
+
+    let assert = tricycle()
+        .args(["titles", "--json"])
+        .arg(root.path())
+        .assert()
+        .success();
+
+    let value: serde_json::Value =
+        serde_json::from_slice(&assert.get_output().stdout).expect("valid JSON");
+    let titles = value.as_array().unwrap();
+    assert_eq!(titles.len(), 1);
+    assert_eq!(titles[0]["id"], "03");
+    assert_eq!(titles[0]["name"], "DVD title 3");
+    assert_eq!(titles[0]["files"].as_array().unwrap().len(), 1);
+    assert!(titles[0]["duration"].is_null());
+    assert!(titles[0]["chapters"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn titles_rejects_a_non_disc_folder() {
+    let root = TempDir::new().unwrap();
+
+    tricycle()
+        .arg("titles")
+        .arg(root.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not a DVD or Blu-ray disc"));
 }
 
 #[test]

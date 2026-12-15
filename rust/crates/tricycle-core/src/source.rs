@@ -71,6 +71,13 @@ pub enum SourceError {
     /// The glob pattern could not be compiled.
     #[error("invalid glob pattern `{pattern}`: {message}")]
     InvalidPattern { pattern: String, message: String },
+    /// A folder that is neither a DVD nor a Blu-ray structure was used where
+    /// a disc was expected.
+    #[error("not a DVD or Blu-ray disc: {0}")]
+    NotADisc(PathBuf),
+    /// Unreadable disc metadata.
+    #[error("could not parse disc metadata in {path}: {reason}")]
+    Disc { path: PathBuf, reason: String },
     /// A filesystem operation failed.
     #[error("could not read {path}: {source}")]
     Io {

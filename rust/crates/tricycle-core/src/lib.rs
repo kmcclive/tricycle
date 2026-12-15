@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod crop;
+pub mod disc;
 pub mod hardware;
 pub mod i18n;
 pub mod job;
@@ -25,6 +26,7 @@ pub use config::{
     ToneMap, Trim, VideoCodec, VideoConfig,
 };
 pub use crop::{DetectError, detect_crop, parse_cropdetect_output};
+pub use disc::{Chapter, DiscTitle, enumerate_titles};
 pub use hardware::{EncoderSupport, HardwareEncoder, detect_encoders};
 pub use i18n::{Language, Translator};
 pub use job::{JobId, JobStatus, Metadata, TranscodeJob, format_timestamp};

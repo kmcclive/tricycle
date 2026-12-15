@@ -15,6 +15,7 @@ use tricycle_core::config::{
     Trim, VideoCodec,
 };
 use tricycle_core::crop;
+use tricycle_core::disc;
 use tricycle_core::job::{Metadata, TranscodeJob, format_timestamp};
 use tricycle_core::media::MediaInfo;
 use tricycle_core::presets::{JobTemplate, builtin};
@@ -95,6 +96,14 @@ enum Commands {
         #[arg(long, default_value = "ffmpeg")]
         ffmpeg: PathBuf,
         /// Print the detected padding as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the titles and chapters of a DVD or Blu-ray folder.
+    Titles {
+        /// Disc root, or the VIDEO_TS/BDMV directory itself.
+        disc_root: PathBuf,
+        /// Print the titles as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -231,6 +240,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             ffmpeg,
             json,
         } => crop_command(&input, &ffmpeg, json),
+        Commands::Titles { disc_root, json } => titles_command(&disc_root, json),
         Commands::Queue(args) => queue_command(args),
     }
 }
@@ -417,6 +427,58 @@ fn crop_command(input: &Path, ffmpeg: &Path, json: bool) -> Result<u8, CliError>
     }
 
     Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// titles
+// ---------------------------------------------------------------------------
+
+fn titles_command(disc_root: &Path, json: bool) -> Result<u8, CliError> {
+    let titles = disc::enumerate_titles(disc_root)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&titles)?);
+    } else {
+        print!("{}", render_titles(&titles));
+    }
+
+    Ok(0)
+}
+
+/// Formats titles for the terminal: id, name, duration, chapter count and
+/// chapter start times.
+fn render_titles(titles: &[disc::DiscTitle]) -> String {
+    if titles.is_empty() {
+        return "No titles found\n".to_string();
+    }
+
+    let mut output = String::new();
+
+    for title in titles {
+        let duration = title
+            .duration
+            .map(format_timestamp)
+            .unwrap_or_else(|| "unknown".into());
+
+        output.push_str(&format!(
+            "{}: {} - {} - {} chapter(s)\n",
+            title.id,
+            title.name,
+            duration,
+            title.chapters.len()
+        ));
+
+        for (index, chapter) in title.chapters.iter().enumerate() {
+            output.push_str(&format!(
+                "  {}. {} {}\n",
+                index + 1,
+                format_timestamp(chapter.start),
+                chapter.title
+            ));
+        }
+    }
+
+    output
 }
 
 fn build_job(args: &TranscodeArgs) -> Result<TranscodeJob, CliError> {
@@ -711,4 +773,53 @@ fn run_queue(path: &Path, ffmpeg: &Path) -> Result<u8, CliError> {
     }
 
     Ok(if failures > 0 { 1 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tricycle_core::disc::{Chapter, DiscTitle};
+
+    use super::*;
+
+    fn title(chapters: Vec<Chapter>, duration: Option<Duration>) -> DiscTitle {
+        DiscTitle {
+            id: "00001".into(),
+            name: "Blu-ray title 1".into(),
+            files: Vec::new(),
+            duration,
+            chapters,
+        }
+    }
+
+    #[test]
+    fn renders_titles_with_chapters() {
+        let output = render_titles(&[title(
+            vec![
+                Chapter {
+                    start: Duration::ZERO,
+                    title: "Chapter 1".into(),
+                },
+                Chapter {
+                    start: Duration::from_secs(30),
+                    title: "Chapter 2".into(),
+                },
+            ],
+            Some(Duration::from_secs(90)),
+        )]);
+
+        assert!(output.contains("00001: Blu-ray title 1 - 00:01:30.000 - 2 chapter(s)"));
+        assert!(output.contains("  1. 00:00:00.000 Chapter 1"));
+        assert!(output.contains("  2. 00:00:30.000 Chapter 2"));
+    }
+
+    #[test]
+    fn renders_unknown_duration_and_empty_list() {
+        let output = render_titles(&[title(Vec::new(), None)]);
+        assert!(output.contains("unknown"));
+        assert!(output.contains("0 chapter(s)"));
+
+        assert_eq!(render_titles(&[]), "No titles found\n");
+    }
 }
