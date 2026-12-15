@@ -40,6 +40,25 @@ Tricycle is an open-source video transcoder for macOS and Windows.  It takes the
 * Windows 7 or later (64-bit)
 * .NET Framework 4.6.1 or later
 
+## Rust + GPUI rewrite
+
+The next generation of Tricycle is being rewritten in Rust with a
+[GPUI](https://gpui.rs) user interface. The new workspace lives in [`rust/`](rust/):
+
+* `tricycle-core` - media probing, ffmpeg command generation, presets, queue and settings
+* `tricycle-cli` - a `tricycle` command-line interface for headless/automated transcodes
+* `tricycle-gpui` - the GPU-accelerated desktop UI
+
+```powershell
+cd rust
+cargo test
+cargo run -p tricycle-gpui
+```
+
+See [`docs/rewrite/ARCHITECTURE.md`](docs/rewrite/ARCHITECTURE.md) for the design.
+The legacy .NET app remains in the repository root and is still built by
+`Tricycle.Windows.sln` / `Tricycle.macOS.sln`.
+
 ## License
 Tricycle is licensed under the [GNU General Public License (GPL) Version 2](COPYING.txt).  Please see the [LICENSE file](LICENSE.txt) for more information.
 
