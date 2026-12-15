@@ -235,10 +235,18 @@ impl TricycleApp {
         self.probe = ProbeState::Probing;
         self.status = SharedString::from(self.t(Msg::Probing));
 
-        let task = cx.background_spawn(async move {
-            let path = PathBuf::from(path);
-            probe::inspect(&path)
-        });
+        let ffprobe = match crate::ffmpeg::find_ffprobe() {
+            Ok(path) => path,
+            Err(error) => {
+                let message = error.to_string();
+                self.status = SharedString::from(message.clone());
+                self.probe = ProbeState::Failed(message);
+                return;
+            }
+        };
+        let path = PathBuf::from(path);
+
+        let task = cx.background_spawn(async move { probe::inspect_with(&path, &ffprobe) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |app, cx| {

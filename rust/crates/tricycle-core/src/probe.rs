@@ -1,8 +1,8 @@
 //! ffprobe JSON parsing and media inspection.
 //!
 //! [`parse_ffprobe_json`] is pure and fully unit-testable;
-//! [`inspect`] is the only function in the crate that spawns a process, and it
-//! only does so when ffprobe is available on `PATH`.
+//! [`inspect`] and [`inspect_with`] are the only functions in the crate that
+//! spawn a process.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -413,7 +413,12 @@ fn normalize_color(value: &str) -> String {
 /// ffprobe must be available on `PATH`; a missing binary surfaces as
 /// [`ProbeError::Io`].
 pub fn inspect(path: &Path) -> Result<MediaInfo, ProbeError> {
-    let output = Command::new("ffprobe")
+    inspect_with(path, Path::new("ffprobe"))
+}
+
+/// Inspects `path` with an explicit `ffprobe` executable.
+pub fn inspect_with(path: &Path, ffprobe: &Path) -> Result<MediaInfo, ProbeError> {
+    let output = Command::new(ffprobe)
         .args([
             "-v",
             "error",
@@ -762,5 +767,16 @@ mod tests {
         assert_eq!(parse_rational("0/0"), None);
         assert_eq!(parse_rational("garbage"), None);
         assert_eq!(parse_rational("1/0"), None);
+    }
+
+    #[test]
+    fn inspect_with_a_missing_ffprobe_is_an_io_error() {
+        let missing = if cfg!(windows) {
+            Path::new("definitely-not-ffprobe.exe")
+        } else {
+            Path::new("definitely-not-ffprobe")
+        };
+        let error = inspect_with(Path::new("movie.mkv"), missing).unwrap_err();
+        assert!(matches!(error, ProbeError::Io(_)), "got {error:?}");
     }
 }
