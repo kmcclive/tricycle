@@ -1,0 +1,55 @@
+name: Rust
+
+on:
+  push:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libvulkan-dev libssl-dev pkg-config
+
+      - name: Test core and CLI
+        run: cargo test -p tricycle-core -p tricycle-cli
+
+      - name: Clippy
+        run: cargo clippy -p tricycle-core -p tricycle-cli --all-targets -- -D warnings
+
+      - name: Build GPUI app
+        run: cargo build -p tricycle-gpui
+
+      - name: Test GPUI state
+        run: cargo test -p tricycle-gpui
